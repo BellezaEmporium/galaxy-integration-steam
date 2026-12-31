@@ -6,8 +6,12 @@
 			"name": "windows.zip"
 		},
 		{
-			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.2.0/mac.zip",
-			"name": "mac.zip"
+			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.2.0/macos_silicon.zip",
+			"name": "macos_silicon.zip"
+		},
+		{
+			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.2.0/macos_classic.zip",
+			"name": "macos_classic.zip"
 		}
 	]
 }
