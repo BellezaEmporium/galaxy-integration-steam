@@ -38,6 +38,9 @@ class ProtocolClient:
     _STATUS_FLAG = 1106
     _STATS_SWEEP_INTERVAL = 15   # seconds between sweeper checks
     _STATS_GRACE_PERIOD = 30     # grace period after the job queue drains
+    _STATS_MAX_RETRIES = 2       # Steam drops excess requests without answering
+    _STATS_BATCH_SIZE = 4        # games (2 requests each)...
+    _STATS_BATCH_DELAY = 0.5     # ...per delay: 16 requests/s, Steam sustains about 20
 
     def __init__(self,
         socket,
@@ -375,14 +378,23 @@ class ProtocolClient:
             raise translate_error(result)
 
     async def import_game_stats(self, game_ids):
-        for game_id in game_ids:
-            self._protobuf_client.job_list.append({"job_name": "import_game_stats", "game_id": game_id})
         if self._stats_sweeper_task is None or self._stats_sweeper_task.done():
             self._stats_sweeper_task = asyncio.create_task(self._stats_sweeper())
+        await self._queue_game_stats(game_ids)
+
+    async def _queue_game_stats(self, game_ids):
+        game_ids = list(game_ids)
+        for i in range(0, len(game_ids), self._STATS_BATCH_SIZE):
+            if not self._stats_cache.pending_game_ids:
+                return  # connection lost: nobody is waiting anymore
+            for game_id in game_ids[i:i + self._STATS_BATCH_SIZE]:
+                self._protobuf_client.job_list.append({"job_name": "import_game_stats", "game_id": game_id})
+            await asyncio.sleep(self._STATS_BATCH_DELAY)
 
     async def _stats_sweeper(self):
         queue_empty_since = None
         last_pending_count = 0
+        retries = 0
         while True:
             await asyncio.sleep(self._STATS_SWEEP_INTERVAL)
             if any(job.get("job_name") == "import_game_stats" for job in self._protobuf_client.job_list):
@@ -397,6 +409,13 @@ class ProtocolClient:
                 queue_empty_since = asyncio.get_running_loop().time()
                 continue
             if asyncio.get_running_loop().time() - queue_empty_since < self._STATS_GRACE_PERIOD:
+                continue
+            if retries < self._STATS_MAX_RETRIES:
+                retries += 1
+                logger.warning("No answer for %d games, retry %d/%d", len(pending), retries, self._STATS_MAX_RETRIES)
+                await self._queue_game_stats(pending)
+                queue_empty_since = None
+                last_pending_count = 0
                 continue
             for game_id in pending:
                 logger.warning("Force-completing stats for %s (response pair never arrived)", game_id)
@@ -571,10 +590,7 @@ class ProtocolClient:
         for ach in game_response.achievements:
             name = ach.localized_name or ach.internal_name
             if name:
-                schema_map[ach.internal_key] = {
-                    "name": name,
-                    "groupid": ach.groupid,
-                }
+                schema_map[ach.internal_key] = name
                 
         achievements_unlocked = []
         for ach in user_response.achievements:

@@ -398,7 +398,7 @@ class SteamNetworkBackend(BackendInterface):
         # Check if cache is already ready
         if not self._games_cache.ready:
             await self._games_cache.wait_ready(GAME_CACHE_IS_READY_TIMEOUT)
-            self._games_cache.add_game_lever = True
+        self._games_cache.add_game_lever = True
         
         owned_games = []
         owned_witcher_3_dlcs = set()
