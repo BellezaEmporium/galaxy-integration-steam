@@ -13,6 +13,8 @@ __changelog__ = {
       - Restore friends' rich presence (in-game status), which had been broken since the 1.3.3 hotfix 1.
       - Fix the download URLs used by Galaxy's auto-update mechanism, which previously returned 404 errors.
       - Update protobuf definitions to their latest version.
+      - Improved Steam response handling and achievement import reliability.
+      - Improved logging for troubleshooting incomplete imports.
     """,
     "2.1.0": """
       - Full support for Galaxy 2.1 Preview.

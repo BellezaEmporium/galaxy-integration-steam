@@ -1,12 +1,12 @@
 {
-	"tag_name": "2.1.0",
+	"tag_name": "2.2.0",
 	"assets": [
 		{
-			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.1.0/windows.zip",
+			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.2.0/windows.zip",
 			"name": "windows.zip"
 		},
 		{
-			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.1.0/mac.zip",
+			"browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-steam/releases/download/2.2.0/mac.zip",
 			"name": "mac.zip"
 		}
 	]

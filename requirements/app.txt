@@ -6,6 +6,9 @@ vdf==3.4
 pyobjc-framework-CoreServices==12.2.1; sys_platform == 'darwin'
 websockets
 dataclasses-json
-cryptography
+# Cryptography's team stopped providing wheels for old Intel Macs.
+# Basically, they've fcked off a whole set of people.
+cryptography==48.0.1 ; sys_platform == "darwin" and platform_machine == "x86_64"
+cryptography ; sys_platform != "darwin" or platform_machine != "x86_64"
 certifi
 psutil

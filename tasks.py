@@ -19,9 +19,15 @@ PROTOC_DIR = os.path.join(BASE_DIR, "protoc")
 with open(os.path.join(BASE_DIR, "src", "manifest.json"), "r") as f:
     MANIFEST = json.load(f)
 
+# Certain deps do not have any macOS universal wheel.
+PLATFORMS = {
+    "windows": "win_amd64",
+    "mac_silicon": "macosx_11_0_arm64",
+    "mac_classic": "macosx_10_15_x86_64"
+}
+
 if sys.platform == 'win32':
     DIST_DIR = os.environ['localappdata'] + '\\GOG.com\\Galaxy\\plugins\\installed'
-    PLATFORM = "win_amd64"
     
     if which("py"):
         PYTHON_EXE = "py -3.13"
@@ -34,7 +40,6 @@ if sys.platform == 'win32':
 
 elif sys.platform == 'darwin':
     DIST_DIR = os.path.realpath(os.path.expanduser("~/Library/Application Support/GOG.com/Galaxy/plugins/installed"))
-    PLATFORM = "macosx_10_13_x86_64"  # @see https://github.com/FriendsOfGalaxy/galaxy-integrations-updater/blob/master/scripts.py
     PYTHON_EXE = "python"
 
     PROTOC_EXE = os.path.join(PROTOC_DIR, "bin", "protoc")
@@ -43,7 +48,18 @@ elif sys.platform == 'darwin':
 
 
 @task
-def build(c, output='output', ziparchive=None):
+def build(c, output='output', ziparchive=None, platform=None):
+    if platform is None:
+        if sys.platform == "win32":
+            platform = PLATFORMS["windows"]
+        elif sys.platform == "darwin":
+            platform = PLATFORMS["macos"]
+        else:
+            raise RuntimeError(f"Unsupported host platform: {sys.platform}")
+
+    if platform not in PLATFORMS.values():
+        raise ValueError(f"Unsupported target platform: {platform}")
+    
     if os.path.exists(output):
         print('--> Removing {} directory'.format(output))
         rmtree(output)
@@ -52,20 +68,40 @@ def build(c, output='output', ziparchive=None):
     # as pip requires --no-deps if --platform is used.
     print('--> Flattening dependencies to temporary requirements file')
     with tempfile.NamedTemporaryFile(mode="w", delete=False) as tmp:
-        c.run(f'"{sys.executable}" -m piptools compile requirements/app.txt --resolver=backtracking --output-file=-', out_stream=tmp)
+        c.run(
+            f'"{sys.executable}" -m piptools compile '
+            'requirements/app.txt --resolver=backtracking --output-file=-',
+            out_stream=tmp
+        )
 
+    if platform == PLATFORMS["mac_classic"]:
+        with open(tmp.name, "r+", encoding="utf-8") as requirements:
+            content = requirements.read()
+            content = content.replace(
+                'cryptography==51.0.1 ; sys_platform != "darwin" or platform_machine != "x86_64"',
+                'cryptography==48.0.1',
+            )
+            requirements.seek(0)
+            requirements.write(content)
+            requirements.truncate()
     # Then install all stuff with pip to output folder
     print('--> Installing with pip for specific version')
     args = [
-        'pip', 'install',
+        sys.executable, '-m', 'pip', 'install',
         '-r', tmp.name,
         '--python-version', '313',
-        '--platform', PLATFORM,
-        '--target "{}"'.format(output),
+        '--implementation', 'cp',
+        '--abi', 'cp313',
+        '--platform', platform,
+        '--only-binary=:all:',
+        '--target', output,
         '--no-compile',
-        '--no-deps'
+        '--no-deps',
     ]
-    c.run(" ".join(args), echo=True)
+    c.run(" ".join(
+        f'"{arg}"' if " " in str(arg) else str(arg)
+        for arg in args
+    ), echo=True)
     os.unlink(tmp.name)
 
     print('--> Copying source files')
@@ -273,6 +309,13 @@ def install(c):
 
 @task
 def pack(c):
-    output = "steam_" + MANIFEST['guid']
-    build(c, output=output, ziparchive='steam_v{}.zip'.format(MANIFEST['version']))
-    rmtree(output)
+    for name, platform in PLATFORMS.items():
+        print(f"--> Building {name} ({platform})")
+        build(
+            c,
+            output=f"steam_{name}",
+            ziparchive=f"{platform}.zip",
+            platform=platform,
+        )
+        print(f"--> Removing steam_{name}")
+        rmtree(f"steam_{name}")
