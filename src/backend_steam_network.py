@@ -5,7 +5,7 @@ from pathlib import Path
 import ssl
 from contextlib import suppress
 import sys
-from typing import Callable, List, Any, Dict, Optional, Union, Coroutine, Iterable, cast
+from typing import Callable, List, Any, Dict, Optional, Union, Coroutine, cast
 from urllib import parse
 from pprint import pformat
 
@@ -13,6 +13,7 @@ from asyncio import Task
 
 from galaxy.api.errors import (
     AuthenticationRequired,
+    BackendError,
     UnknownBackendResponse,
     UnknownError,
     BackendTimeout,
@@ -35,7 +36,6 @@ from galaxy.api.types import (
 
 from backend_interface import BackendInterface
 from http_client import HttpClient
-from galaxy.api.consts import LocalGameState
 from persistent_cache_state import PersistentCacheState
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
+ACHIEVEMENTS_IMPORT_TIMEOUT = 10 * 60
 USER_INFO_CACHE_INITIALIZED_TIMEOUT = 30
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
@@ -97,11 +98,6 @@ class SteamNetworkBackend(BackendInterface):
         self._stats_cache : StatsCache = StatsCache()
         self._times_cache : TimesCache = TimesCache()
         self._friends_cache : FriendsCache = FriendsCache()
-
-        # Maps parent game appid (str) -> list of owned DLC appids (str).
-        # Populated once in get_owned_games, reused for achievement expansion
-        # without re-iterating the games cache (_sent_apps side effects).
-        self._dlcs_by_parent: Dict[str, List[str]] = {}
 
         async def user_presence_update_handler(user_id: str, proto_user_info: ProtoUserInfo):
             # Convert proto_user_info to a UserPresence object and pass both the
@@ -148,6 +144,8 @@ class SteamNetworkBackend(BackendInterface):
         await self._cancel_task(self._steam_run_task)
 
     async def _cancel_task(self, task):
+        if task is None:  # authenticate() was never called
+            return
         with suppress(asyncio.CancelledError):
             task.cancel()
             await task
@@ -400,13 +398,13 @@ class SteamNetworkBackend(BackendInterface):
         # Check if cache is already ready
         if not self._games_cache.ready:
             await self._games_cache.wait_ready(GAME_CACHE_IS_READY_TIMEOUT)
+            self._games_cache.add_game_lever = True
         
         owned_games = []
         owned_witcher_3_dlcs = set()
         
         # Build DLC map first
         dlcs_by_parent: Dict[str, List[Dlc]] = {}
-        self._dlcs_by_parent = {}
         
         async for app in self._games_cache.get_dlcs():
             if app.parent is not None:
@@ -415,7 +413,6 @@ class SteamNetworkBackend(BackendInterface):
                 dlcs_by_parent.setdefault(parent_id, []).append(
                     Dlc(dlc_appid, app.title, LicenseInfo(LicenseType.SinglePurchase, None))
                 )
-                self._dlcs_by_parent.setdefault(parent_id, []).append(dlc_appid)
         
         try:
             chunk_size = 500
@@ -519,46 +516,22 @@ class SteamNetworkBackend(BackendInterface):
         if self._user_info_cache.steam_id is None:
             raise AuthenticationRequired()
         
-        # Expand DLC IDs
-        expanded_ids = list(game_ids)
-        base_ids_set = set(game_ids)
-        for parent_id, dlc_appids in self._dlcs_by_parent.items():
-            if parent_id in base_ids_set:
-                expanded_ids.extend(dlc_appids)
-        
-        # Check if any games are currently running
-        running_games = []
-        if self._local_games_cache:
-            running_games = [
-                game.game_id for game in cast(Iterable[Any], self._local_games_cache)
-                if LocalGameState.Running in game.local_game_state
-            ]
-        
-        # If games are running, use shorter timeout and immediate refresh
-        if any(game_id in running_games for game_id in game_ids):
-            logger.info(f"Games are running, using aggressive refresh")
-            await self._websocket_client.refresh_game_stats(expanded_ids)
-            await self._stats_cache.wait_ready(30)  # 30 seconds for running games
-        else:
-            # Games not running, use standard timeout
-            await self._websocket_client.refresh_game_stats(expanded_ids)
-            await self._stats_cache.wait_ready(60)  # 1 minute for idle games
-        
+        # DLCs are not requested: their achievements belong to the parent game, in Steam's
+        # schema as in the new Achievement Sets. Asking for a DLC appid returns NoMatch.
+        await self._websocket_client.refresh_game_stats(game_ids)
+        # Upper bound only: every request ends by itself (answer, refusal or sweeper).
+        await self._stats_cache.wait_ready(ACHIEVEMENTS_IMPORT_TIMEOUT)
+
         if not self._stats_cache.ready:
             pending = sorted(self._stats_cache.pending_game_ids)
             logger.warning(
-                "Stats import incomplete; %d ids never reported: %s", 
-                len(pending), 
+                "Stats import incomplete; %d ids never reported: %s",
+                len(pending),
                 pending[:20]
             )
-            # Instead of forcing finish, try one more time for running games
-            if any(game_id in running_games for game_id in game_ids):
-                await self._websocket_client.refresh_game_stats(expanded_ids)
-                await self._stats_cache.wait_ready(30)
-            
-            if not self._stats_cache.ready:
-                self._stats_cache.finish_game_stats_import()
-        
+            for game_id in pending:
+                self._stats_cache.fail_stats(game_id)
+
         logger.info("Finished preparing the achievements context")
 
     def achievements_import_complete(self):
@@ -567,15 +540,11 @@ class SteamNetworkBackend(BackendInterface):
     async def get_unlocked_achievements(self, game_id: str, context: Any) -> List[Achievement]:
         logger.info(f"Asked for achievs for {game_id}")
 
-        raw_achievements = []
-        game_stats = self._stats_cache.get(game_id)
-        if game_stats and "achievements" in game_stats:
-            raw_achievements.extend(game_stats["achievements"])
+        if self._stats_cache.is_unavailable(game_id):
+            # An error keeps what Galaxy already has; an empty list would mean "none unlocked".
+            raise BackendError(f"Steam did not provide achievements for {game_id}")
 
-        for dlc_appid in self._dlcs_by_parent.get(game_id, []):
-            dlc_stats = self._stats_cache.get(dlc_appid)
-            if dlc_stats and "achievements" in dlc_stats:
-                raw_achievements.extend(dlc_stats["achievements"])
+        raw_achievements = (self._stats_cache.get(game_id) or {}).get("achievements") or []
 
         achievements = []
         seen = set()

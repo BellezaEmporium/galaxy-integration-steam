@@ -11,8 +11,8 @@ async def test_not_authenticated(plugin):
 
 @pytest.mark.asyncio
 async def test_get_achievements_success(authenticated_plugin):
-    authenticated_plugin._backend._stats_cache = {"236850": {'achievements': [{'unlock_time': 1551887210, 'name': 'name 1'},
-                                                                     {'unlock_time': 1551887134, 'name': 'name 2'}]}}
+    authenticated_plugin._backend._stats_cache.update_stats("236850", None, [{'unlock_time': 1551887210, 'name': 'name 1'},
+                                                                     {'unlock_time': 1551887134, 'name': 'name 2'}])
     achievements = await authenticated_plugin.get_unlocked_achievements("236850", None)
     assert achievements == [
         Achievement(1551887210, None, "name 1"),
@@ -22,7 +22,7 @@ async def test_get_achievements_success(authenticated_plugin):
 
 @pytest.mark.asyncio
 async def test_initialize_cache(authenticated_plugin):
-    authenticated_plugin._backend._stats_cache = {"17923": {'achievements': [{'unlock_time': 123,'name':'name'}]}}
+    authenticated_plugin._backend._stats_cache.update_stats("17923", None, [{'unlock_time': 123,'name':'name'}])
     achievements = await authenticated_plugin.get_unlocked_achievements("17923", None)
     assert achievements == [
         Achievement(123, None , "name")
@@ -36,8 +36,8 @@ async def test_no_game_time(authenticated_plugin):
 
 @pytest.mark.asyncio
 async def test_trailing_whitespace(authenticated_plugin):
-    authenticated_plugin._backend._stats_cache = {"236850": {'achievements': [{'unlock_time': 1551887210, 'name': 'name 1 '},
-                                                                     {'unlock_time': 1551887134, 'name': 'name 2    '}]}}
+    authenticated_plugin._backend._stats_cache.update_stats("236850", None, [{'unlock_time': 1551887210, 'name': 'name 1 '},
+                                                                     {'unlock_time': 1551887134, 'name': 'name 2    '}])
     achievements = await authenticated_plugin.get_unlocked_achievements("236850", None)
     assert achievements == [
         Achievement(1551887210, None, "name 1"),

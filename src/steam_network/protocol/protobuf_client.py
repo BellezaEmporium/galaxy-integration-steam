@@ -85,6 +85,14 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 LOG_SENSITIVE_DATA = False
 
+
+def _eresult_name(eresult: int) -> str:
+    try:
+        return EResult(eresult).name
+    except ValueError:  # code added by Valve since our last update
+        return str(eresult)
+
+
 GET_APP_RICH_PRESENCE = "Community.GetAppRichPresenceLocalization#1"
 GET_LAST_PLAYED_TIMES = 'Player.ClientGetLastPlayedTimes#1'
 CLOUD_CONFIG_DOWNLOAD = 'CloudConfigStore.Download#1'
@@ -109,6 +117,7 @@ class ProtobufClient:
     _IP_OBFUSCATION_MASK = 0x606573A4
     _MSG_PROTOCOL_VERSION = 65580
     _MSG_CLIENT_PACKAGE_VERSION = 1561159470
+    _RECV_TIMEOUT = 2  # seconds; new jobs are picked up at least this often
 
     def __init__(self, set_socket : ClientConnection):
         self._socket :                      ClientConnection = set_socket
@@ -127,7 +136,7 @@ class ProtobufClient:
         self.user_nicknames_handler:        Optional[Callable[[dict], Awaitable[None]]] = None
         self.license_import_handler:        Optional[Callable[[Any], Awaitable[None]]] = None
         self.app_info_handler:              Optional[Callable] = None
-        self.package_info_handler:          Optional[Callable[[], None]] = None
+        self.package_info_handler:          Optional[Callable[[str], None]] = None
         self.translations_handler:          Optional[Callable[[int, Any], Awaitable[None]]] = None
         self.user_achievements_handler:     Optional[Callable[[Any, Any], Any]] = None
         self.game_achievements_handler:     Optional[Callable[[Any, Any], Any]] = None
@@ -143,6 +152,7 @@ class ProtobufClient:
         self.collections = {'event': asyncio.Event(),
                             'collections': dict()}
         self._recv_task: Optional[asyncio.Task[Any]] = None
+
     async def close(self, send_log_off):
         if (self._recv_task is not None):
             self._recv_task.cancel()
@@ -175,7 +185,7 @@ class ProtobufClient:
 
                 try:
                     self._recv_task = asyncio.create_task(self._socket.recv())
-                    packet = await asyncio.wait_for(self._recv_task, 2)
+                    packet = await asyncio.wait_for(self._recv_task, self._RECV_TIMEOUT)
                     self._recv_task = None
                     await self._process_packet(packet)
                 except asyncio.TimeoutError:
@@ -526,13 +536,14 @@ class ProtobufClient:
         await self._send(EMsg.ClientPICSProductInfoRequest, message)
 
     async def get_apps_info(self, app_ids):
+        app_ids = list(dict.fromkeys(app_ids))
+        if not app_ids:
+            return
         logger.info("Sending call %s with %d app_ids", repr(EMsg.ClientPICSProductInfoRequest), len(app_ids))
         message = CMsgClientPICSProductInfoRequest()
-
         for app_id in app_ids:
-            info = message.apps.add() 
-            info.appid = app_id
-
+            info = message.apps.add()
+            info.appid = int(app_id)
         await self._send(EMsg.ClientPICSProductInfoRequest, message)
 
     async def get_presence_localization(self, appid, language='english'):
@@ -617,6 +628,9 @@ class ProtobufClient:
                 if self._session_id != header.client_sessionid: 
                     logger.warning('Received session_id %s while client one is %s', header.client_sessionid, self._session_id) 
             await self._process_message(emsg, header, packet[8 + header_len:])
+        elif emsg == EMsg.DestJobFailed and package_size >= 15:
+            # extended header: emsg u32, header size u8, header version u16, target job id u64
+            await self._process_dest_job_failed(struct.unpack_from("<Q", packet, 7)[0])
         else:
             logger.warning("Packet for %d -> EMsg.%s with extended header - ignoring", emsg, EMsg(emsg).name)
 
@@ -736,6 +750,7 @@ class ProtobufClient:
                 user_info.game_id = user.gameid
                 rich_presence: Dict[str, str] = {}
                 for element in user.rich_presence:
+                    rich_presence[element.key] = element.value
                     if element.key in ('status', 'steam_display') and "#" in element.value:
                         translation_appids.add(int(user.gameid))
                 user_info.rich_presence = rich_presence
@@ -784,8 +799,9 @@ class ProtobufClient:
 
         def product_info_handler(packages, apps):
             for info in packages:
+                package_id = str(info.packageid)
                 if self.package_info_handler:
-                    self.package_info_handler()
+                    self.package_info_handler(package_id)
 
                 package_id = str(info.packageid)
                 package_content = vdf.binary_loads(info.buffer[4:])
@@ -822,15 +838,25 @@ class ProtobufClient:
                             self.app_info_handler(appid=appid, title=title, type=type_, parent=parent)
 
                     elif 'public_only' in appinfo:
-                        logger.debug(f'AppID {appid} found with no specific structure (limited public info)')
+                        logger.debug(
+                            'AppID %s found with no specific structure (limited public info)',
+                            appid
+                        )
+
+                        if self.app_info_handler:
+                            self.app_info_handler(
+                                appid=appid,
+                                title='unknown',
+                                type='unknown',
+                                parent=None
+                            )
 
                 except KeyError:
                     logger.warning(f"Unrecognized app structure {app_content}")
                     if self.app_info_handler:
                         self.app_info_handler(appid=appid, title='unknown', type='unknown', parent=None)
 
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, product_info_handler, message.packages, message.apps) 
+        product_info_handler(message.packages, message.apps)
 
         if len(apps_to_parse) > 0:
             logger.debug("Apps to parse: %s", str(apps_to_parse))
@@ -870,6 +896,26 @@ class ProtobufClient:
                     logger.debug("Failed to parse collection entry", exc_info=True)
         self.collections['event'].set()
 
+    @staticmethod
+    def _parse_achievements(message, method, game_id, eresult, body):
+        """Return the parsed message (empty if the game has no achievements) or None if Steam refused."""
+        if eresult == EResult.OK:
+            message.ParseFromString(body)
+        elif eresult != EResult.NoMatch:  # NoMatch: this app simply has no achievements
+            logger.warning("%s failed for %s: %s", method, game_id, _eresult_name(eresult))
+            return None
+        return message
+
+    async def _process_dest_job_failed(self, job_id: int):
+        """Steam could not route one of our requests: no other answer will come for it."""
+        _, kind = self._job_context_map.get(job_id, (None, None))
+        if kind == "user":
+            await self._process_user_achievements_response(job_id, EResult.Fail, b"")
+        elif kind == "schema":
+            await self._process_game_achievements_response(job_id, EResult.Fail, b"")
+        else:
+            logger.warning("Steam failed to deliver job %d", job_id)
+
     async def _process_user_achievements_response(self, target_job_id, eresult, body):
         logger.info("Processing GetUserAchievements response")
         ctx = self._job_context_map.pop(target_job_id, None)
@@ -877,11 +923,7 @@ class ProtobufClient:
             logger.warning("Unmapped job ID for user achievements")
             return
         game_id, _ = ctx
-        message = CPlayer_GetUserAchievements_Response()
-        if eresult == EResult.OK:
-            message.ParseFromString(body)
-        else:
-            logger.warning("GetUserAchievements failed for %s: %s", game_id, EResult(eresult).name)
+        message = self._parse_achievements(CPlayer_GetUserAchievements_Response(), "GetUserAchievements", game_id, eresult, body)
         if self.user_achievements_handler:
             result = self.user_achievements_handler(game_id, message)
             if asyncio.iscoroutine(result):
@@ -894,11 +936,7 @@ class ProtobufClient:
             logger.warning("Unmapped job ID for game achievements")
             return
         game_id, _ = ctx
-        message = CPlayer_GetGameAchievements_Response()
-        if eresult == EResult.OK:
-            message.ParseFromString(body)
-        else:
-            logger.warning("GetGameAchievements failed for %s: %s", game_id, EResult(eresult).name)
+        message = self._parse_achievements(CPlayer_GetGameAchievements_Response(), "GetGameAchievements", game_id, eresult, body)
         if self.game_achievements_handler:
             result = self.game_achievements_handler(game_id, message)
             if asyncio.iscoroutine(result):

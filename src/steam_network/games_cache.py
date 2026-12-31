@@ -53,7 +53,9 @@ class GamesCache(ProtoCache):
         super(GamesCache, self).__init__()
         self._storing_map: LicensesCache = LicensesCache()
         self._license_by_package: Dict[str, License] = {}
-        self._license_by_appid: Dict[str, License] = {}
+        self._pending_packages: Set[str] = set()
+        self._pending_appids: Set[str] = set()
+        self._licenses_by_appid: Dict[str, Set[str]] = {}
         self._sent_apps: List[App] = []
         self._apps_added: List[App] = []
         self.add_game_lever: bool = False
@@ -65,20 +67,39 @@ class GamesCache(ProtoCache):
     def reset_storing_map(self):
         self._storing_map = LicensesCache()
         self._license_by_package = {}
-        self._license_by_appid = {}
+        self._licenses_by_appid = {}
+        self._pending_packages.clear()
+        self._pending_appids.clear()
+
+        self._parsing_status = ParsingStatus()
+        self._update_ready_state()
 
     def start_packages_import(self, steam_licenses: List[SteamLicense]):
-        package_ids = self.get_package_ids()
-        self._parsing_status.packages_to_parse = 0
+        if self._parsing_status.packages_to_parse is None:
+            self._parsing_status.packages_to_parse = 0
+        if self._parsing_status.apps_to_parse is None:
+            self._parsing_status.apps_to_parse = 0
         for steam_license in steam_licenses:
             pkg_id = str(steam_license.license.package_id)
-            if pkg_id in package_ids:
+            if pkg_id in self._pending_packages:
                 continue
-            lic = License(package_id=pkg_id, shared=steam_license.shared)
-            self._storing_map.licenses.append(lic)
-            self._license_by_package[pkg_id] = lic
-            self._parsing_status.packages_to_parse += 1
-        self._parsing_status.apps_to_parse = 0
+            lic = self._license_by_package.get(pkg_id)
+            if lic is None:
+                lic = License(
+                    package_id=pkg_id,
+                    shared=steam_license.shared
+                )
+                self._storing_map.licenses.append(lic)
+                self._license_by_package[pkg_id] = lic
+            if lic.app_ids and all(
+                appid in self._storing_map.apps
+                for appid in lic.app_ids
+            ):
+                continue
+            self._pending_packages.add(pkg_id)
+        self._parsing_status.packages_to_parse = len(
+            self._pending_packages
+        )
         self._update_ready_state()
 
     def consume_added_games(self):
@@ -105,9 +126,12 @@ class GamesCache(ProtoCache):
             if lic.app_ids and all(app in self._storing_map.apps for app in lic.app_ids)
         }
 
-    def update_packages(self):
-        if self._parsing_status.packages_to_parse is not None:
-            self._parsing_status.packages_to_parse -= 1
+    def update_packages(self, package_id):
+        package_id = str(package_id)
+        self._pending_packages.discard(package_id)
+        self._parsing_status.packages_to_parse = len(
+            self._pending_packages
+        )
         self._update_ready_state()
 
     async def __consume_resolved_apps(self, shared_licenses: bool, apptype: str):
@@ -146,37 +170,53 @@ class GamesCache(ProtoCache):
             yield app
 
     def update_license_apps(self, package_id, appid):
-        if self._parsing_status.apps_to_parse is None:
-            self._parsing_status.apps_to_parse = 0
-        self._parsing_status.apps_to_parse += 1
-        lic = self._license_by_package.get(str(package_id))
-        if lic is not None:
-            lic.app_ids.add(appid)
-            self._license_by_appid[str(appid)] = lic
+        package_id = str(package_id)
+        appid = str(appid)
+        lic = self._license_by_package.get(package_id)
+        if lic is None:
+            logger.warning(
+                "Received AppID %s for unknown package %s",
+                appid,
+                package_id
+            )
+            return
+        lic.app_ids.add(appid)
+        self._licenses_by_appid.setdefault(
+            appid, set()
+        ).add(package_id)
+        if appid not in self._storing_map.apps:
+            self._pending_appids.add(appid)
+        self._parsing_status.apps_to_parse = len(
+            self._pending_appids
+        )
 
     def update_app_title(self, appid, title, type, parent):
         appid = str(appid)
-        lic = self._license_by_appid.get(appid)
-        if lic is not None:
-            if self._parsing_status.apps_to_parse is not None:
-                self._parsing_status.apps_to_parse -= 1
-
-        new_app = App(appid=appid, title=title, type=type, parent=parent)
+        self._pending_appids.discard(appid)
+        self._parsing_status.apps_to_parse = len(
+            self._pending_appids
+        )
+        new_app = App(
+            appid=appid,
+            title=title,
+            type=type,
+            parent=parent
+        )
         self._storing_map.apps[appid] = new_app
         if self.add_game_lever and new_app not in self._sent_apps:
             self._apps_added.append(new_app)
-
         self._update_ready_state()
 
     def _update_ready_state(self):
-        if (self._parsing_status.packages_to_parse is not None and
-            self._parsing_status.packages_to_parse <= 0 and
-            self._parsing_status.apps_to_parse is not None and
-            self._parsing_status.apps_to_parse <= 0):
-            if self._ready_event.is_set():
-                return
-            logger.info("Setting state to ready")
-            self._ready_event.set()
+        if (
+            self._parsing_status.packages_to_parse is not None
+            and self._parsing_status.packages_to_parse == 0
+            and self._parsing_status.apps_to_parse is not None
+            and self._parsing_status.apps_to_parse == 0
+        ):
+            if not self._ready_event.is_set():
+                logger.info("Setting state to ready")
+                self._ready_event.set()
         else:
             self._ready_event.clear()
 
@@ -193,11 +233,15 @@ class GamesCache(ProtoCache):
             return
         self._storing_map = LicensesCache.from_json(cache['licenses'])
         self._license_by_package = {}
-        self._license_by_appid = {}
+        self._licenses_by_appid = {}
+        self._pending_packages.clear()
+        self._pending_appids.clear()
         for lic in self._storing_map.licenses:
             self._license_by_package[lic.package_id] = lic
             for appid in lic.app_ids:
-                self._license_by_appid[str(appid)] = lic
+                self._licenses_by_appid.setdefault(
+                    str(appid), set()
+                ).add(lic.package_id)
         for app in self._storing_map.apps.values():
             if app.parent is not None:
                 app.parent = str(app.parent)

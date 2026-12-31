@@ -1,8 +1,19 @@
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 __branch__ = "galaxy-2.1"
 __changelog__ = {
     "unreleased": '''
     ''',
+    "2.2.0": """
+      - Fix achievements not being imported.
+      - Fix a bug where Steam-rejected responses caused previously retrieved achievements to be erased.
+      - Stop requesting achievements for DLC AppIDs, as Steam always returns `NoMatch` for them, reducing the number of requests.
+      - Fix imports being prematurely terminated when Steam fails to route requests (`DestJobFailed`) or the connection is lost. These cases now wait for a successful response instead.
+      - Fix an `UnboundLocalError` that could crash the reconnection loop when Steam was unreachable, typically when Galaxy starts before the network connection is available.
+      - Fix shutdown crashes when the user has never connected to Steam.
+      - Restore friends' rich presence (in-game status), which had been broken since the 1.3.3 hotfix 1.
+      - Fix the download URLs used by Galaxy's auto-update mechanism, which previously returned 404 errors.
+      - Update protobuf definitions to their latest version.
+    """,
     "2.1.0": """
       - Full support for Galaxy 2.1 Preview.
       - Update code for Python 3.13 compatibility.

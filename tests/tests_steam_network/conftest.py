@@ -3,9 +3,6 @@ from unittest.mock import MagicMock, AsyncMock
 import pytest
 
 
-from plugin import SteamNetworkBackend
-
-
 @pytest.fixture
 def websocket_client():
     mock = MagicMock(spec=())
@@ -26,7 +23,7 @@ def create_sn_plugin(create_plugin_with_backend, mocker, websocket_client):
     """sn stands for SteamNetwork"""
     async def function(cache):
         mocker.patch('backend_steam_network.WebSocketClient', return_value=websocket_client)
-        plugin = create_plugin_with_backend(SteamNetworkBackend.SteamNetwork, cache=cache)
+        plugin = create_plugin_with_backend(cache=cache)
         return plugin
 
     return function

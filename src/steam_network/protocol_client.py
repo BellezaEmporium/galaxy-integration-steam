@@ -141,6 +141,12 @@ class ProtocolClient:
         return secrets.token_bytes()
 
     async def close(self, send_log_off):
+        if self._stats_sweeper_task is not None:
+            self._stats_sweeper_task.cancel()
+            self._stats_sweeper_task = None
+        # answers to the requests sent on this connection will never come
+        for game_id in self._stats_cache.pending_game_ids:
+            self._stats_cache.fail_stats(game_id)
         await self._protobuf_client.close(send_log_off)
 
     async def wait_closed(self):
@@ -376,6 +382,7 @@ class ProtocolClient:
 
     async def _stats_sweeper(self):
         queue_empty_since = None
+        last_pending_count = 0
         while True:
             await asyncio.sleep(self._STATS_SWEEP_INTERVAL)
             if any(job.get("job_name") == "import_game_stats" for job in self._protobuf_client.job_list):
@@ -384,16 +391,26 @@ class ProtocolClient:
             pending = self._stats_cache.pending_game_ids
             if not pending:
                 return
-            if queue_empty_since is None:
+            if queue_empty_since is None or len(pending) < last_pending_count:
+                # still receiving answers: restart the grace period
+                last_pending_count = len(pending)
                 queue_empty_since = asyncio.get_running_loop().time()
                 continue
             if asyncio.get_running_loop().time() - queue_empty_since < self._STATS_GRACE_PERIOD:
                 continue
-            for game_id in list(pending):
-                logger.warning("Force-completing stats for %s (response pair never arrived)", game_id)
+            for game_id in pending:
+                has_user = game_id in self._temp_user_achievements
+                has_schema = game_id in self._temp_game_achievements
+                logger.warning(
+                    "Force-completing stats for %s "
+                    "(user_response=%s, schema_response=%s)",
+                    game_id,
+                    has_user,
+                    has_schema,
+                )
                 self._temp_user_achievements.pop(game_id, None)
                 self._temp_game_achievements.pop(game_id, None)
-                self._stats_cache.update_stats(game_id, None, [])
+                self._stats_cache.fail_stats(game_id)
             return
 
     async def import_game_times(self):
@@ -519,8 +536,8 @@ class ProtocolClient:
         if title and type:
             self._games_cache.update_app_title(appid, title, type, parent)
 
-    def _package_info_handler(self):
-        self._games_cache.update_packages()
+    def _package_info_handler(self, package_id):
+        self._games_cache.update_packages(package_id)
 
     async def _translations_handler(self, appid, translations=None):
         if appid and translations:
@@ -531,43 +548,68 @@ class ProtocolClient:
             self._translations_cache[appid] = None
             await self._protobuf_client.get_presence_localization(appid)
 
-    def _user_achievements_handler(self, game_id: str, response: CPlayer_GetUserAchievements_Response):
+    # `response` is None when Steam refused the request
+    def _user_achievements_handler(self, game_id: str, response: Optional[CPlayer_GetUserAchievements_Response]):
         logger.debug(f"Received user achievements list for {game_id}")
         self._temp_user_achievements[game_id] = response
         self._merge_and_update_stats(game_id)
 
-    def _game_achievements_handler(self, game_id: str, response: CPlayer_GetGameAchievements_Response):
+    def _game_achievements_handler(self, game_id: str, response: Optional[CPlayer_GetGameAchievements_Response]):
         logger.debug(f"Received game achievements schema for {game_id}")
         self._temp_game_achievements[game_id] = response
         self._merge_and_update_stats(game_id)
 
     def _merge_and_update_stats(self, game_id: str):
         if game_id not in self._temp_user_achievements or game_id not in self._temp_game_achievements:
-            return  # Wait until we have both responses before processing
-            
+            return
         user_response = self._temp_user_achievements.pop(game_id)
         game_response = self._temp_game_achievements.pop(game_id)
-        
-        # link internal_key -> localized_name
+        if game_response is None or user_response is None:
+            self._stats_cache.fail_stats(game_id)
+            return
+        if (
+            user_response.schema_version != game_response.schema_version
+            or user_response.schema_hash != game_response.schema_hash
+        ):
+            logger.warning("Achievement schema mismatch for %s", game_id)
+            self._stats_cache.fail_stats(game_id)
+            return
+        if not game_response.achievements and not game_response.groups:
+            self._stats_cache.update_stats(game_id, None, [])
+            return
         schema_map = {}
         for ach in game_response.achievements:
             name = ach.localized_name or ach.internal_name
             if name:
-                schema_map[ach.internal_key] = name
-                
+                schema_map[ach.internal_key] = {
+                    "name": name,
+                    "groupid": ach.groupid,
+                }
+        groups_map = {
+            group.groupid: {
+                "name": group.localized_name,
+                "dlcappid": group.dlcappid,
+                "archived": group.archived,
+                "developeronly": group.developeronly,
+                "ispublic": group.ispublic,
+            }
+            for group in game_response.groups
+        }
         achievements_unlocked = []
         for ach in user_response.achievements:
-            if ach.unlocked and ach.unlock_time > 0:
-                name = schema_map.get(ach.internal_key)
-                if name is not None:
-                    achievements_unlocked.append({
-                        'id': ach.internal_key,
-                        'unlock_time': ach.unlock_time,
-                        'name': name.strip() or name
-                    })
-                    
-        # Update stats cache with merged achievement data. 
-        # Stats data is not available in this flow, so we pass None.
+            if not ach.unlocked or ach.unlock_time <= 0:
+                continue
+            schema = schema_map.get(ach.internal_key)
+            if schema is None:
+                continue
+            group = groups_map.get(schema["groupid"])
+            achievements_unlocked.append({
+                "id": ach.internal_key,
+                "unlock_time": ach.unlock_time,
+                "name": schema["name"].strip() or schema["name"],
+                "groupid": schema["groupid"],
+                "dlcappid": group["dlcappid"] or None if group else None,
+            })
         self._stats_cache.update_stats(game_id, None, achievements_unlocked)
 
     async def _user_authentication_handler(self, key, value):

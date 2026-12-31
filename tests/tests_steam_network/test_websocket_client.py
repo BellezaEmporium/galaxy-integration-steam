@@ -60,6 +60,7 @@ def protocol_client(mocker):
     protocol_client.get_steam_app_ownership_ticket = AsyncMock()
     protocol_client.register_auth_ticket_with_cm = AsyncMock()
     protocol_client.close = AsyncMock()
+    protocol_client.say_hello = AsyncMock()
     protocol_client.wait_closed = AsyncMock()
     return protocol_client
 

@@ -95,6 +95,7 @@ class WebSocketClient:
         #this loop lets us recover from certain errors by restarting the tasks that handle logging in and receiving information from Steam.
         #we expect it to run once, close down normally, then break the while loop. But when we hit an error we can recover from, we need to start over. 
         while True:
+            pending = None  # read in `finally`, even when connecting fails
             try:
                 await self._ensure_connected()
 
@@ -104,7 +105,6 @@ class WebSocketClient:
                 run_task = asyncio.create_task(self._protocol_client.run())
                 auth_lost = create_future_factory()
                 auth_task = asyncio.create_task(self._all_auth_calls(auth_lost))
-                pending = None
                 try:
                     done, pending = await asyncio.wait({run_task, auth_task}, return_when=asyncio.FIRST_COMPLETED)
                     if auth_task in done:
@@ -220,9 +220,9 @@ class WebSocketClient:
         return result
 
     async def refresh_game_stats(self, game_ids):
-        self._stats_cache.start_game_stats_import(game_ids)
         if self._protocol_client is None:
             raise RuntimeError("Protocol client is not initialized.")
+        self._stats_cache.start_game_stats_import(game_ids)
         await self._protocol_client.import_game_stats(game_ids)
 
     async def refresh_game_times(self):
@@ -307,7 +307,7 @@ class WebSocketClient:
                 self._current_ws_address = ws_address
                 try:
                     # Use the top-level connect API which is stable across recent versions
-                    self._websocket = await asyncio.wait_for(websockets.connect(ws_address, ssl=self._ssl_context, max_size=MAX_INCOMING_MESSAGE_SIZE), 5)
+                    self._websocket = await asyncio.wait_for(websockets.connect(ws_address, ssl=self._ssl_context, proxy=None, max_size=MAX_INCOMING_MESSAGE_SIZE, open_timeout=15), 25)
                     self._protocol_client = ProtocolClient(
                         self._websocket,
                         self._friends_cache,
